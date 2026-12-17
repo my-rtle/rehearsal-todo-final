@@ -80,3 +80,8 @@ async def test_it_stores_item_without_classification_when_ai_unavailable():
 
             assert mock_store.call_args[0][0] == expected_item
             assert result == expected_item
+
+
+@pytest.mark.asyncio
+async def test_deliberate_failure_20223145():
+    assert 1 + 1 == 3, "deliberate failure for exam Q5-3(a)"
