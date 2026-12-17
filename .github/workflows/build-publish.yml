@@ -1,0 +1,115 @@
+name: build-publish
+
+on:
+  workflow_call:
+    inputs:
+      registry:
+        description: "ghcr 또는 ar"
+        type: string
+        required: true
+      sha:
+        description: "빌드할 커밋 SHA (비우면 github.sha)"
+        type: string
+        required: false
+        default: ""
+    outputs:
+      digest:
+        description: "push 된 이미지의 digest"
+        value: ${{ jobs.publish.outputs.digest }}
+      image:
+        description: "digest 없는 이미지 이름"
+        value: ${{ jobs.publish.outputs.image }}
+
+permissions: {}
+
+jobs:
+  publish:
+    name: publish (${{ inputs.registry }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write          # ghcr.io push (GITHUB_TOKEN)
+      id-token: write          # AR : Workload Identity Federation (키 파일 없음)
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+      image: ${{ steps.names.outputs.image }}
+    steps:
+      - name: Resolve image name and tag
+        id: names
+        env:
+          REGISTRY: ${{ inputs.registry }}
+          OWNER: ${{ github.repository_owner }}
+          PROJECT: ${{ vars.GCP_PROJECT_ID }}
+          AR_REPO: ${{ vars.GCP_AR_REPO }}
+          SHA: ${{ inputs.sha || github.sha }}
+        run: |
+          case "${REGISTRY}" in
+            ghcr) image="ghcr.io/${OWNER,,}/todo-gemini-agent-final" ;;
+            ar)   image="asia-northeast3-docker.pkg.dev/${PROJECT}/${AR_REPO}/todo-gemini-agent-final" ;;
+            *)    echo "registry must be ghcr or ar" >&2; exit 1 ;;
+          esac
+          {
+            echo "image=${image}"
+            echo "sha=${SHA}"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.names.outputs.sha }}
+          persist-credentials: false
+
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        if: inputs.registry == 'ar'
+        id: gcp
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: inputs.registry == 'ghcr'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: inputs.registry == 'ar'
+        with:
+          registry: asia-northeast3-docker.pkg.dev
+          username: oauth2accesstoken
+          password: ${{ steps.gcp.outputs.access_token }}
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: push
+        with:
+          context: .
+          file: Dockerfile-20223145
+          platforms: linux/amd64
+          push: true
+          provenance: mode=max
+          tags: ${{ steps.names.outputs.image }}:${{ steps.names.outputs.sha }}
+
+      - name: Save digest for downstream jobs
+        env:
+          IMAGE: ${{ steps.names.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          SHA: ${{ steps.names.outputs.sha }}
+          REGISTRY: ${{ inputs.registry }}
+        run: |
+          mkdir -p out
+          {
+            echo "image=${IMAGE}"
+            echo "digest=${DIGEST}"
+            echo "sha=${SHA}"
+          } > "out/meta-${REGISTRY}.txt"
+          cat "out/meta-${REGISTRY}.txt"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ inputs.registry }}
+          path: out/meta-${{ inputs.registry }}.txt
+          retention-days: 7
